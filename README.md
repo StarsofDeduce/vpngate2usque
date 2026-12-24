@@ -1,5 +1,7 @@
 # vpngate2usque
 
+**简体中文** | [English](README.en.md)
+
 一个纯 Python（零第三方依赖）的工具，用于从 [VPNGate](https://www.vpngate.net/) 批量筛选节点、执行 **OpenVPN 协议握手测活**、批量导出 IP 版 `.ovpn` 配置，并**一键加密导入到 Windows 本机 [Usque](https://github.com/GeorgeXie2333/usque-app) 链式代理**。
 
 同时提供 **暗色桌面图形界面（Tkinter GUI）** 与 **命令行界面（CLI）**。
@@ -17,7 +19,7 @@
   - 可选排除筑波大学公共中继（`public-vpn-*`）
 - **真实 OpenVPN 协议握手测活**：发送 `P_CONTROL_HARD_RESET_CLIENT_V2` 控制包并校验服务端回复 `P_CONTROL_HARD_RESET_SERVER_V2`，支持并发直连或通过 SOCKS5 代理（含 `UDP ASSOCIATE`，可自动检测本机代理或 Usque 的 `127.0.0.1:1080`）测活。
 - **原生 Usque 批量导入与管理**：
-  - 默认命名格式 `{country} {ip}`（例如 `Japan 203.136.20.85`），支持自定义模板；
+  - 默认命名格式 `{country} {ip}`（例如 `Japan 203.0.113.18`），支持自定义模板；
   - 严格对齐 Usque OpenVPN 配置校验规则、Record v3 结构、Windows DPAPI 加密（`Usque/chain-profiles/v1/{uuid}`）与 `catalog.json.lock` 原子写入；
   - 自动去重（可选覆盖更新），并提供「Usque 已导入配置管理」页面，支持批量测活并安全清理失效节点（自动保护当前选中项不被删除）。
 
@@ -99,6 +101,20 @@ python vpngate_to_usque.py --prune-dead
 | `--import-usque` | 自动批量导入到本机 Usque 链式代理 |
 | `--replace` | 若 Usque 已存在同端点/同名配置则覆盖更新（默认跳过重复） |
 | `--list-usque` / `--prune-dead` | 列出 / 测活并清理 Usque 已导入的失效配置 |
+
+---
+
+## 其他客户端适配与合作开发意向
+
+目前本项目原生支持将筛选与测活后的 VPNGate OpenVPN 配置直接导入 **Windows 版 Usque**，同时支持批量导出标准 `.ovpn` 文件供其他客户端手动使用。
+
+本项目非常欢迎并期待与**其他 VPN / 代理客户端作者及开源社区开发者合作开发**，共同扩展更多客户端的一键导入与跨平台适配，包括但不限于：
+
+- **Usque 多平台支持**：macOS（Keychain）、Linux（Secret Service）、Android 端批量同步导入
+- **其他 OpenVPN / 代理客户端**：OpenVPN GUI、OpenVPN Connect、Tunnelblick、SoftEther、sing-box / Mihomo / Clash 生态、v2rayN、NekoRay / NekoBox 等客户端的配置转换与自动导入适配器
+- **架构与插件化**：将抓取、筛选、协议测活与各客户端导入适配器解耦，支持插件式接入更多出口源与目标客户端
+
+如果你是相关客户端的维护者或有兴趣共同推进多客户端适配，欢迎直接提交 **Issue** 交流合作意向，或发起 **Pull Request** 贡献代码！
 
 ---
 
