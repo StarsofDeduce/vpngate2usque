@@ -1,5 +1,5 @@
 """
-Native Windows Usque chain-profile storage reader/writer.
+Cross-platform Usque chain-profile storage reader/writer.
 
 Implements exact byte-for-byte parity with GeorgeXie2333/usque-app:
   - crates/usque-core/src/chain_exit/store.rs   (Windows DPAPI + atomic file store)
@@ -11,17 +11,16 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
-from ctypes import wintypes
 import ipaddress
 import json
-import msvcrt
+import stat
+import tempfile
 import os
 import re
-import secrets
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Iterator, Optional, Protocol
 
 MAX_CONFIG_BYTES = 128 * 1024
 MAX_RECORD_PLAINTEXT_BYTES = 192 * 1024
@@ -45,7 +44,7 @@ CRYPTPROTECT_UI_FORBIDDEN = 0x1
 
 class _DATA_BLOB(ctypes.Structure):
     _fields_ = [
-        ("cbData", wintypes.DWORD),
+        ("cbData", ctypes.c_uint32),
         ("pbData", ctypes.POINTER(ctypes.c_char)),
     ]
 
@@ -65,7 +64,7 @@ def _dpapi_crypt(profile_id: str, data: bytes, encrypt: bool) -> bytes:
     if os.name != "nt":
         raise UsqueStoreError("Usque DPAPI 导入仅支持 Windows 平台。")
 
-    crypt32 = ctypes.windll.crypt32
+    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
     kernel32 = ctypes.windll.kernel32
     kernel32.LocalFree.argtypes = [ctypes.c_void_p]
     kernel32.LocalFree.restype = ctypes.c_void_p
@@ -141,7 +140,9 @@ def _split_words(line: str) -> Optional[list[str]]:
 
 def _parse_endpoint(host_raw: str, port_raw: str) -> tuple[str, int, Optional[bool]]:
     try:
-        port = int(port_raw)
+        if not re.fullmatch(r"\+?[0-9]+", port_raw):
+            raise ValueError
+        port = int(port_raw.lstrip("+0") or "0")
     except ValueError as exc:
         raise UsqueStoreError(f"无效端口: {port_raw}") from exc
     if not (1 <= port <= 65535):
@@ -149,6 +150,8 @@ def _parse_endpoint(host_raw: str, port_raw: str) -> tuple[str, int, Optional[bo
 
     host = host_raw.lstrip("[").rstrip("]")
     try:
+        if "%" in host:
+            raise ValueError
         ip = ipaddress.ip_address(host)
         if ip.is_unspecified or ip.is_loopback or ip.is_multicast or ip.is_link_local:
             raise UsqueStoreError(f"非法的端点 IP: {host}")
@@ -183,7 +186,10 @@ def _parse_proto(value: str) -> tuple[str, Optional[bool]]:
 
 
 def _is_int_in_range(val: str, lo: int, hi: int) -> bool:
-    return val.isdigit() and lo <= int(val) <= hi
+    if not re.fullmatch(r"\+?[0-9]+", val):
+        return False
+    digits = val.lstrip("+0") or "0"
+    return len(digits) <= 10 and lo <= int(digits) <= hi
 
 
 @dataclass
@@ -211,7 +217,7 @@ def validate_and_parse_openvpn(ovpn_text: str, sanitize: bool = True) -> ParsedO
     text = ovpn_text.lstrip("\ufeff")
     # Check disallowed control chars (matches ImportSecrets::validate)
     for ch in text:
-        if ord(ch) < 32 and ch not in ("\r", "\n", "\t"):
+        if (ord(ch) < 32 or 127 <= ord(ch) <= 159) and ch not in ("\r", "\n", "\t"):
             raise UsqueStoreError("配置文件包含非法控制字符")
 
     blocks: set[str] = set()
@@ -224,6 +230,8 @@ def validate_and_parse_openvpn(ovpn_text: str, sanitize: bool = True) -> ParsedO
     requires_auth = False
     requires_key_password = False
     kept_lines: list[str] = []
+    # Upstream also caps the runtime configuration after rewriting endpoints.
+    runtime_bytes = 0
 
     for raw_line in text.splitlines():
         s = raw_line.strip()
@@ -234,6 +242,7 @@ def validate_and_parse_openvpn(ovpn_text: str, sanitize: bool = True) -> ParsedO
                 raise UsqueStoreError(f"内联块 <{active_block}> 包含非法字符")
             if active_block == "key" and "ENCRYPTED" in s:
                 requires_key_password = True
+            runtime_bytes += len(s.encode()) + 1
             kept_lines.append(raw_line)
             continue
 
@@ -249,6 +258,7 @@ def validate_and_parse_openvpn(ovpn_text: str, sanitize: bool = True) -> ParsedO
                 raise UsqueStoreError(f"不支持或重复的内联块: <{bname}>")
             blocks.add(bname)
             active_block = bname
+            runtime_bytes += len(s.encode()) + 1
             kept_lines.append(raw_line)
             continue
 
@@ -306,7 +316,7 @@ def validate_and_parse_openvpn(ovpn_text: str, sanitize: bool = True) -> ParsedO
             allowed = True
         elif name == "remote-cert-tls" and args == ["server"]:
             allowed = True
-        elif name == "verify-x509-name" and len(args) == 2 and args[0] and len(args[0]) <= 256 and args[1] in ("name", "name-prefix", "subject"):
+        elif name == "verify-x509-name" and len(args) == 2 and args[0] and len(args[0].encode()) <= 256 and args[1] in ("name", "name-prefix", "subject"):
             allowed = True
         elif name in ("tls-version-min", "tls-version-max") and len(args) == 1 and args[0] in ("1.2", "1.3"):
             allowed = True
@@ -334,6 +344,8 @@ def validate_and_parse_openvpn(ovpn_text: str, sanitize: bool = True) -> ParsedO
                 continue
             raise UsqueStoreError(f"Usque 不支持的 OpenVPN 指令: {s}")
 
+        if name not in ("remote", "proto", "remote-random", "setenv"):
+            runtime_bytes += len(s.encode()) + 1
         directives.add(name)
         kept_lines.append(raw_line)
 
@@ -373,6 +385,15 @@ def validate_and_parse_openvpn(ovpn_text: str, sanitize: bool = True) -> ParsedO
             raise UsqueStoreError("端点数量超过 16 个上限")
 
     first = candidates[0]
+    endpoint = first["endpoint"]
+    proto_name = "tcp-client" if selected_protocol == "openvpn_tcp" else "udp"
+    runtime_bytes += len(f"remote {endpoint['host']} {endpoint['port']}\nproto {proto_name}\n")
+    if "remote-cert-tls" not in directives:
+        runtime_bytes += len("remote-cert-tls server\n")
+    if "tls-version-min" not in directives:
+        runtime_bytes += len("tls-version-min 1.2\n")
+    if runtime_bytes > MAX_CONFIG_BYTES:
+        raise UsqueStoreError("Usque runtime configuration exceeds 128 KB")
     first_v6 = first["ipv6"]
     if first_v6 is True:
         address_family = "IPv6"
@@ -412,61 +433,132 @@ class UsqueProfileInfo:
     is_active: bool = False
 
 
-class UsqueChainStore:
-    """Manages Usque chain-profiles directory using exact Usque Windows DPAPI format."""
+class ProfileCipher(Protocol):
+    def seal(self, profile_id: str, plaintext: bytes) -> bytes: ...
+    def open(self, profile_id: str, ciphertext: bytes) -> bytes: ...
 
-    def __init__(self, data_dir: Optional[Path] = None):
+
+class WindowsDpapiCipher:
+    def seal(self, profile_id: str, plaintext: bytes) -> bytes:
+        return _dpapi_crypt(profile_id, plaintext, True)
+
+    def open(self, profile_id: str, ciphertext: bytes) -> bytes:
+        return _dpapi_crypt(profile_id, ciphertext, False)
+
+
+class VaultError(UsqueStoreError):
+    """Vault failures must not be mistaken for an empty profile catalog."""
+
+
+def _local(path: Path, directory: bool = False) -> bool:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    expected = stat.S_ISDIR if directory else stat.S_ISREG
+    if not expected(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise UsqueStoreError(f"Unsafe path (link or unexpected file type): {path}")
+    return True
+
+
+def _private_dir(path: Path) -> None:
+    if not _local(path, True):
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _local(path, True)
+
+
+def _read_local(path: Path, limit: int) -> bytes:
+    _local(path)
+    with os.fdopen(os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)), "rb") as f:
+        data = f.read(limit + 1)
+    if len(data) > limit:
+        raise UsqueStoreError(f"File too large: {path.name}")
+    return data
+
+
+@contextlib.contextmanager
+def _file_lock(path: Path) -> Iterator[None]:
+    _local(path)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def _atomic_write(path: Path, data: bytes) -> None:
+    _local(path)
+    fd, tmp = tempfile.mkstemp(prefix=".chain-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            if os.name != "nt":
+                os.fchmod(fd, 0o600)
+            f.write(data)
+            f.flush()
+            os.fsync(fd)
+        _local(path)
+        os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+class UsqueChainStore:
+    def __init__(self, data_dir: Optional[Path] = None, cipher: Optional[ProfileCipher] = None,
+                 config_path: Optional[Path] = None, client_id: str = "windows"):
         self.data_dir = Path(data_dir) if data_dir else default_usque_data_dir()
         self.profiles_dir = self.data_dir / "chain-profiles"
-        self.config_path = self.data_dir / "config.json"
+        self.config_path = Path(config_path) if config_path else self.data_dir / "config.json"
+        self.client_id = client_id
+        self.cipher = WindowsDpapiCipher() if cipher is None else cipher
 
     def get_active_profile_ids(self) -> set[str]:
         """Read config.json to find currently selected or scenario-retained chain profile IDs."""
         retained: set[str] = set()
-        if not self.config_path.exists():
-            return retained
         try:
             cfg = json.loads(self.config_path.read_text(encoding="utf-8"))
-        except Exception:
+        except FileNotFoundError:
             return retained
+        except (OSError, ValueError) as exc:
+            raise UsqueStoreError("Cannot determine active profiles / 无法读取 Usque 配置。") from exc
 
         net = cfg.get("network") or {}
         ce = net.get("chain_exit") or {}
         if ce.get("profile_id"):
-            retained.add(str(ce["profile_id"]))
+            retained.add(str(ce["profile_id"]).lower())
 
         for sc in cfg.get("scenarios") or []:
             sc_net = sc.get("network") or sc
             sc_ce = sc_net.get("chain_exit") or {}
             if sc_ce.get("profile_id"):
-                retained.add(str(sc_ce["profile_id"]))
+                retained.add(str(sc_ce["profile_id"]).lower())
         return retained
 
     @contextlib.contextmanager
     def _exclusive_lock(self) -> Iterator[None]:
-        self.profiles_dir.mkdir(parents=True, exist_ok=True)
-        lock_path = self.profiles_dir / "catalog.json.lock"
-        fh = open(lock_path, "a+b")
-        try:
-            fh.seek(0)
-            msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
-            try:
-                yield
-            finally:
-                fh.seek(0)
-                try:
-                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-                except OSError:
-                    pass
-        finally:
-            fh.close()
+        _private_dir(self.profiles_dir)
+        with _file_lock(self.profiles_dir / "catalog.json.lock"):
+            _local(self.profiles_dir, True)
+            yield
 
     def _iter_profile_files(self) -> list[tuple[str, Path]]:
-        if not self.profiles_dir.exists():
+        if not _local(self.profiles_dir, True):
             return []
         found: list[tuple[str, Path]] = []
         for entry in self.profiles_dir.iterdir():
-            if not entry.is_file() or not entry.name.endswith(".profile"):
+            if not entry.name.endswith(".profile") or not _local(entry):
                 continue
             stem = entry.name[: -len(".profile")]
             try:
@@ -478,16 +570,19 @@ class UsqueChainStore:
         return found
 
     def _read_record(self, profile_id: str, path: Path) -> dict[str, Any]:
-        raw = path.read_bytes()
-        if len(raw) > MAX_RECORD_CIPHERTEXT_BYTES:
-            raise UsqueStoreError(f"Profile {profile_id} 超过最大密文大小")
-        plain = _dpapi_crypt(profile_id, raw, encrypt=False)
-        return json.loads(plain.decode("utf-8"))
+        raw = _read_local(path, MAX_RECORD_CIPHERTEXT_BYTES)
+        plain = self.cipher.open(profile_id, raw)
+        record = json.loads(plain.decode("utf-8"))
+        if record.get("version") != 1 and len(plain) > MAX_RECORD_PLAINTEXT_BYTES:
+            raise UsqueStoreError("Profile plaintext too large")
+        if record["summary"]["id"] != profile_id:
+            raise UsqueStoreError("Profile ID mismatch")
+        return record
 
     def list_profiles(self) -> list[UsqueProfileInfo]:
-        active_ids = self.get_active_profile_ids()
         results: list[UsqueProfileInfo] = []
         with self._exclusive_lock():
+            active_ids = self.get_active_profile_ids()
             for pid, path in self._iter_profile_files():
                 try:
                     rec = self._read_record(pid, path)
@@ -507,7 +602,9 @@ class UsqueChainStore:
                             is_active=(pid in active_ids),
                         )
                     )
-                except Exception:
+                except VaultError:
+                    raise
+                except (ValueError, TypeError, KeyError, AttributeError, UsqueStoreError):
                     # Skip unreadable foreign/corrupted files without breaking listing
                     continue
         results.sort(key=lambda x: (x.source, x.name.lower(), x.id))
@@ -544,9 +641,12 @@ class UsqueChainStore:
             eff_user = "vpn"
             eff_pass = "vpn"
 
-        active_ids = self.get_active_profile_ids()
+        for field in (eff_user, eff_pass, private_key_password):
+            if len(field.encode()) > 2048 or any(ch in field for ch in "\0\r\n"):
+                raise UsqueStoreError("Invalid credential length or control character")
 
         with self._exclusive_lock():
+            active_ids = self.get_active_profile_ids()
             existing_files = self._iter_profile_files()
             existing_records: list[tuple[str, Path, dict[str, Any]]] = []
             metadata_bytes = 0
@@ -557,7 +657,9 @@ class UsqueChainStore:
                     metadata_bytes += len(
                         json.dumps(rec.get("summary", {}), separators=(",", ":"), ensure_ascii=False).encode("utf-8")
                     )
-                except Exception:
+                except VaultError:
+                    raise
+                except (ValueError, TypeError, KeyError, AttributeError, UsqueStoreError):
                     continue
 
             # Check duplicate by (source=openvpn_custom, host, port, protocol) or exact name
@@ -598,6 +700,7 @@ class UsqueChainStore:
 
             if matched is not None and replace_existing and matched[0] not in active_ids:
                 profile_id = matched[0]
+                metadata_bytes -= len(json.dumps(matched[2]["summary"], separators=(",", ":"), ensure_ascii=False).encode())
                 status = "replaced"
             else:
                 if len(existing_files) >= MAX_IMPORTED_PROFILES:
@@ -648,26 +751,11 @@ class UsqueChainStore:
             if len(plaintext) > MAX_RECORD_PLAINTEXT_BYTES:
                 raise UsqueStoreError("序列化后的配置超过 192 KB 限制。")
 
-            ciphertext = _dpapi_crypt(profile_id, plaintext, encrypt=True)
+            ciphertext = self.cipher.seal(profile_id, plaintext)
             if not ciphertext or len(ciphertext) > MAX_RECORD_CIPHERTEXT_BYTES:
-                raise UsqueStoreError("DPAPI 加密结果超出大小限制。")
+                raise UsqueStoreError("加密结果超出大小限制。")
 
-            # Atomic write matching ChainProfileStore::write (.chain-<rand> -> fsync -> replace)
-            tmp_path = self.profiles_dir / f".chain-{secrets.token_hex(6)}"
-            target_path = self.profiles_dir / f"{profile_id}.profile"
-            try:
-                with open(tmp_path, "wb") as f:
-                    f.write(ciphertext)
-                    f.flush()
-                    os.fsync(f.fileno())
-                os.replace(tmp_path, target_path)
-            except Exception:
-                if tmp_path.exists():
-                    try:
-                        tmp_path.unlink()
-                    except OSError:
-                        pass
-                raise
+            _atomic_write(self.profiles_dir / f"{profile_id}.profile", ciphertext)
 
             return (
                 UsqueProfileInfo(
@@ -687,12 +775,16 @@ class UsqueChainStore:
 
     def remove_profile(self, profile_id: str) -> bool:
         """Safely remove a non-active chain profile by UUID."""
-        active_ids = self.get_active_profile_ids()
-        if profile_id in active_ids:
-            raise UsqueStoreError(f"配置 {profile_id} 当前在 Usque 中被选中/使用中，不能删除。")
+        try:
+            if str(uuid.UUID(profile_id)) != profile_id:
+                raise ValueError
+        except ValueError as exc:
+            raise UsqueStoreError("Invalid profile UUID") from exc
         with self._exclusive_lock():
+            if profile_id in self.get_active_profile_ids():
+                raise UsqueStoreError(f"配置 {profile_id} 当前在 Usque 中被选中/使用中，不能删除。")
             target = self.profiles_dir / f"{profile_id}.profile"
-            if not target.exists():
+            if not _local(target):
                 return False
             target.unlink()
             return True

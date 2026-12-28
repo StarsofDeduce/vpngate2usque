@@ -8,11 +8,21 @@ import sys
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Optional
 
 from .probe import detect_probe_socks5_proxy, probe_endpoint, probe_nodes_batch
-from .usque_store import UsqueChainStore, UsqueStoreError, default_usque_data_dir
+from .usque_store import UsqueChainStore, UsqueStoreError
+from .usque_clients import (
+    AndroidBatchExporter,
+    create_store_for_client,
+    list_adb_devices,
+    list_supported_clients,
+    push_bundle_via_adb,
+)
 from .vpngate import (
+    FILTER_PRESETS,
+    safe_filename,
     DEFAULT_BASE_URL,
     FilterOptions,
     VpnGateNode,
@@ -20,13 +30,9 @@ from .vpngate import (
     download_node_ovpn,
     expand_and_filter_nodes,
     fetch_vpngate_nodes,
+    safe_filename,
     sort_nodes,
 )
-
-
-def _safe_filename(name: str) -> str:
-    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", name).strip()
-    return cleaned or "vpngate_node"
 
 
 def _fmt_uptime(node: VpnGateNode) -> str:
@@ -103,8 +109,23 @@ def batch_download_ovpn(
     return results
 
 
+class FilterParser(argparse.ArgumentParser):
+    def parse_args(self, args=None, namespace=None):
+        parsed = super().parse_args(args, namespace)
+        # Apply defaults after parsing so option order never changes precedence.
+        preset = next(item for item in FILTER_PRESETS if item.id == (parsed.preset or "all_reset"))
+        defaults = dict(country="" if preset.countries == "全部" else preset.countries,
+                        proto=preset.protocol, max_days=preset.max_days,
+                        min_speed=preset.min_speed_mbps, max_ping=preset.max_ping_ms,
+                        exclude_public=preset.exclude_public_academic, sort=preset.sort_by)
+        for key, value in defaults.items():
+            if getattr(parsed, key) is None:
+                setattr(parsed, key, value)
+        return parsed
+
+
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
+    p = FilterParser(
         prog="vpngate_to_usque",
         description="VPNGate 节点批量筛选、OpenVPN 握手测活、导出 .ovpn 并自动导入 Usque 工具",
     )
@@ -117,20 +138,32 @@ def build_parser() -> argparse.ArgumentParser:
         help="OpenVPN 握手测活用 SOCKS5 代理: auto(自动检测) / direct(直连) / socks5://127.0.0.1:7890",
     )
 
+    p.add_argument("--target", choices=["auto", *(c.id for c in list_supported_clients())],
+                   default="auto", help="Usque 客户端 (默认自动识别本机桌面系统)")
+    p.add_argument("--list-clients", action="store_true", help="列出客户端、存储方式和默认路径")
+    p.add_argument("--list-adb", action="store_true", help="列出 Android / Android TV 设备")
+    p.add_argument("--export-android-dir", type=Path, metavar="DIR", help="导出 Android 批量导入目录")
+    p.add_argument("--export-android-zip", type=Path, metavar="FILE", help="导出 Android 批量导入 ZIP")
+    p.add_argument("--adb-push", action="store_true", help="通过 adb 推送配置，随后在 Usque 中批量导入")
+    p.add_argument("--adb-serial", metavar="SERIAL", help="指定 adb 设备序列号")
+    p.add_argument("--adb-remote-dir", metavar="PATH", default="/sdcard/Download/Usque_VPNGate",
+                   help="设备目标目录 (默认 %(default)s)")
+
     # Filtering options
-    p.add_argument("-c", "--country", default="", help="筛选国家/地区，逗号分隔 (如: JP,US 或 日本,美国)")
-    p.add_argument("--proto", choices=("udp", "tcp", "both"), default="udp", help="协议筛选 (默认: udp，与视频一致)")
+    p.add_argument("--preset", choices=[item.id for item in FILTER_PRESETS], help="筛选预设，显式参数优先")
+    p.add_argument("-c", "--country", help="筛选国家/地区，逗号分隔 (如: JP,US 或 日本,美国)")
+    p.add_argument("--proto", choices=("udp", "tcp", "both"), help="协议筛选 (默认: udp，与视频一致)")
     p.add_argument("--max-days", type=float, default=None, help="最大运行天数 (例如: 7 表示仅选 <=7 天的新鲜节点)")
     p.add_argument("--min-days", type=float, default=None, help="最小运行天数")
     p.add_argument("--min-speed", type=float, default=None, help="最低带宽速度 (Mbps)")
     p.add_argument("--max-ping", type=int, default=None, help="最大官网 Ping (ms)")
     p.add_argument("--max-sessions", type=int, default=None, help="最大在线会话数")
     p.add_argument("--min-score", type=int, default=None, help="最低官网评分")
-    p.add_argument("--exclude-public", action="store_true", help="排除筑波大学公共中继 (public-vpn-*)，优先志愿住宅节点")
+    p.add_argument("--exclude-public", action=argparse.BooleanOptionalAction, default=None, help="排除筑波大学公共中继 (public-vpn-*)，优先志愿住宅节点")
     p.add_argument(
         "--sort",
         choices=("uptime", "rtt", "speed", "ping", "score"),
-        default="uptime",
+        default=None,
         help="排序方式 (默认: uptime 运行天数从低到高)",
     )
     p.add_argument("--limit", type=int, default=0, help="最多导出/导入多少个节点 (0 表示不限制)")
@@ -149,7 +182,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--export-dir", default="", help="批量导出 .ovpn 文件到此目录")
     p.add_argument("--import-usque", action="store_true", help="自动批量导入到本机 Usque 链式代理")
     p.add_argument("--replace", action="store_true", help="若 Usque 已存在同端点/同名配置则覆盖更新 (默认跳过重复)")
-    p.add_argument("--usque-dir", default="", help=f"Usque 数据目录 (默认: {default_usque_data_dir()})")
+    p.add_argument("--usque-dir", default="", help="Usque 数据目录 (默认随客户端选择)")
+    p.add_argument("--usque-config", type=Path, metavar="PATH", help="单独指定 Usque config.json 路径")
 
     # Utility / management actions
     p.add_argument("--list-countries", action="store_true", help="列出当前 VPNGate 所有可用国家/地区统计")
@@ -208,6 +242,41 @@ def _handle_prune_dead(store: UsqueChainStore, probe_proxy_arg: str, timeout: fl
     return 0
 
 
+def _export_android(args: argparse.Namespace, profiles: list[tuple[str, str]]) -> int:
+    if args.adb_push and args.export_android_dir is None:
+        with TemporaryDirectory() as temp_dir:
+            return _write_android_bundle(args, profiles, Path(temp_dir))
+    return _write_android_bundle(args, profiles, args.export_android_dir)
+
+
+def _write_android_bundle(args: argparse.Namespace, profiles: list[tuple[str, str]],
+                          folder: Optional[Path]) -> int:
+    if args.adb_push and folder is not None and any(
+        path.suffix.lower() == ".ovpn" for path in folder.glob("*")
+    ):
+        raise UsqueStoreError("目录含其他 .ovpn，已取消推送。请使用空目录或省略 --export-android-dir。")
+    result = AndroidBatchExporter().export_bundle(
+        profiles, bundle_dir=folder, zip_path=args.export_android_zip,
+    )
+    if args.export_android_dir:
+        print(f"Android 批量导入目录: {result.bundle_dir}")
+    if result.zip_path:
+        print(f"Android ZIP: {result.zip_path} ({len(result.files)} 个配置)")
+    if args.adb_push and folder is not None:
+        # The adapter pushes every .ovpn in its source directory.
+        current = set(result.files)
+        if any(p.suffix.lower() == ".ovpn" and p.name not in current for p in folder.iterdir()):
+            raise UsqueStoreError("目录含其他 .ovpn，已取消推送。请使用空目录或省略 --export-android-dir。")
+        push = push_bundle_via_adb(folder, serial=args.adb_serial, remote_dir=args.adb_remote_dir)
+        print(f"ADB: {len(push.pushed)} 个文件已推送至 {push.remote_dir}")
+        for filename, reason in push.failed.items():
+            print(f"[推送失败] {filename}: {reason}", file=sys.stderr)
+        if push.failed:
+            return 1
+    print("请在设备上打开 Usque → 链式代理 → OpenVPN → 批量导入。")
+    return 0
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -218,13 +287,44 @@ def main(argv: Optional[list[str]] = None) -> int:
         launch_gui()
         return 0
 
-    store = UsqueChainStore(Path(args.usque_dir) if args.usque_dir else None)
+    try:
+        return _run(args)
+    except (UsqueStoreError, OSError) as exc:
+        print(f"错误: {exc}", file=sys.stderr)
+        return 1
 
-    if args.list_usque:
-        return _handle_list_usque(store)
 
-    if args.prune_dead:
-        return _handle_prune_dead(store, args.probe_proxy, args.probe_timeout, args.workers)
+def _run(args: argparse.Namespace) -> int:
+    if args.list_clients:
+        print(f"{'ID':9} {'Platform':27} {'Mode':18} Default storage")
+        for client in list_supported_clients():
+            mode = "Native encrypted" if client.supports_direct_store else "Batch / ADB"
+            print(f"{client.id:9} {client.label_en:27} {mode:18} {client.default_data_dir_hint}")
+        return 0
+    if args.list_adb:
+        print(f"{'Serial':24} {'State':16} {'Model':20} Product")
+        for device in list_adb_devices():
+            print(f"{device.serial:24} {device.state:16} {device.model:20} {device.product}")
+        return 0
+
+    android = bool(args.export_android_dir or args.export_android_zip or args.adb_push)
+    if args.target == "android":
+        print("AndroidKeyStore 密钥绑定设备，无法直接读写加密存储。"
+              "请使用 --export-android-dir、--export-android-zip 或 --adb-push。")
+        if args.list_usque or args.prune_dead or args.import_usque:
+            return 2
+        if not (android or args.export_dir or args.list_countries):
+            return 0
+
+    if args.list_usque or args.prune_dead or (args.import_usque and not args.list_countries):
+        store = create_store_for_client(
+            client_id=args.target, data_dir=Path(args.usque_dir) if args.usque_dir else None,
+            config_path=args.usque_config,
+        )
+        if args.list_usque:
+            return _handle_list_usque(store)
+        if args.prune_dead:
+            return _handle_prune_dead(store, args.probe_proxy, args.probe_timeout, args.workers)
 
     http_proxy = detect_http_proxy(args.proxy)
     nodes = fetch_vpngate_nodes(base_url=args.mirror, proxy=http_proxy, log=print)
@@ -275,7 +375,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     print()
     _print_table(filtered, args.name_template)
 
-    if not filtered or (not args.export_dir and not args.import_usque):
+    if not filtered:
+        return 1 if android else 0
+    if not (args.export_dir or args.import_usque or android):
         return 0
 
     print(f"\n正在下载 {len(filtered)} 个节点的 IP 版 .ovpn 配置...")
@@ -289,10 +391,16 @@ def main(argv: Optional[list[str]] = None) -> int:
             ovpn = ovpn_map.get((n.ip, n.port, n.protocol))
             if not ovpn:
                 continue
-            fname = _safe_filename(n.format_name(args.name_template)) + ".ovpn"
+            fname = safe_filename(n.format_name(args.name_template)) + ".ovpn"
             (out_dir / fname).write_text(ovpn, encoding="utf-8", newline="\n")
             exported += 1
         print(f"已导出 {exported} 个 .ovpn 文件至: {out_dir.resolve()}")
+
+    if android:
+        profiles = [(safe_filename(n.format_name(args.name_template)), config) for n in filtered
+                    if (config := ovpn_map.get((n.ip, n.port, n.protocol)))]
+        if _export_android(args, profiles):
+            return 1
 
     if args.import_usque:
         imported = replaced = skipped = failed = 0
