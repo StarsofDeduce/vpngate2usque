@@ -5,14 +5,16 @@ from __future__ import annotations
 import base64
 import csv
 import html as html_lib
+import ipaddress
 import os
 import re
 import shutil
 import subprocess
+import unicodedata
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
-from typing import Callable, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 DEFAULT_BASE_URL = "https://www.vpngate.net"
 USER_AGENT = (
@@ -47,7 +49,43 @@ COUNTRY_ALIASES: dict[str, tuple[str, ...]] = {
     "阿联酋": ("united arab emirates", "ae"),
     "缅甸": ("myanmar", "mm"),
     "中国": ("china", "cn"),
+    "瑞士": ("switzerland", "ch"),
+    "瑞典": ("sweden", "se"),
+    "意大利": ("italy", "it"),
+    "西班牙": ("spain", "es"),
+    "土耳其": ("turkey", "türkiye", "tr"),
+    "墨西哥": ("mexico", "mx"),
+    "阿根廷": ("argentina", "ar"),
 }
+for _aliases in tuple(COUNTRY_ALIASES.values()):
+    for _alias in _aliases:
+        COUNTRY_ALIASES[_alias] = _aliases
+        COUNTRY_ALIASES[_alias.upper()] = _aliases
+
+
+@dataclass(frozen=True)
+class FilterPreset:
+    id: str
+    label_zh: str
+    label_en: str
+    countries: str
+    protocol: str = "udp"
+    max_days: Optional[float] = None
+    min_speed_mbps: Optional[float] = None
+    max_ping_ms: Optional[int] = None
+    exclude_public_academic: bool = False
+    sort_by: str = "uptime"
+
+
+FILTER_PRESETS = (
+    FilterPreset("jp_fresh_udp", "日本新上线 UDP", "Japan Fresh UDP", "Japan",
+                 max_days=7.0, exclude_public_academic=True),
+    FilterPreset("fast_asia_us", "日美韩高速", "JP/US/KR High-Speed", "JP,US,KR",
+                 min_speed_mbps=50.0, max_ping_ms=100, sort_by="speed"),
+    FilterPreset("residential_udp", "仅住宅 UDP", "Residential UDP Only", "全部",
+                 max_days=14.0, exclude_public_academic=True),
+    FilterPreset("all_reset", "重置 / 全部", "Reset / All", "全部"),
+)
 
 
 @dataclass
@@ -145,23 +183,139 @@ class FilterOptions:
     sort_by: str = "uptime"  # "uptime", "speed", "ping", "score", "rtt"
 
 
+def safe_filename(name: str, fallback: str = "vpngate_node") -> str:
+    """Return a single portable filename component, sanitizing the fallback too."""
+    for candidate in (name, fallback, "vpngate_node"):
+        clean = "".join(c for c in candidate if unicodedata.category(c) not in ("Cc", "Cf", "Cs"))
+        clean = re.sub(r'[<>:"/\\|?*]+', "_", clean)
+        clean = re.sub(r"\.{2,}", "_", clean.strip(" ."))[:64].rstrip(" .")
+        stem = clean.partition(".")[0].rstrip().upper()
+        if clean and not re.fullmatch(r"CON|PRN|AUX|NUL|(?:COM|LPT)[1-9¹²³]", stem):
+            return clean
+    return "vpngate_node"
+
+
+def _validated_host(host: str) -> str:
+    """Normalize literal IPs and IDNA names without performing DNS lookups."""
+    if not isinstance(host, str) or not host or "%" in host:
+        raise ValueError("Invalid host")
+    if host.startswith("[") and host.endswith("]"):
+        return str(ipaddress.IPv6Address(host[1:-1]))
+    try:
+        return str(ipaddress.ip_address(host))
+    except ValueError:
+        pass
+    host = host.encode("idna").decode("ascii")
+    labels = host.removesuffix(".").split(".")
+    if (len(host) > 254 or re.fullmatch(r"[0-9.]+", host)
+            or any(not re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", label)
+                   for label in labels)):
+        raise ValueError("Invalid host")
+    return host
+
+
+def summarize_ovpn(ovpn_text: str) -> dict[str, Any]:
+    """Preview allowlisted directives only. Never include inline payloads or paths."""
+    lines = ovpn_text.splitlines()
+    result: dict[str, Any] = {
+        "protocol": None, "remotes": [], "cipher": None, "auth": None,
+        "inline_blocks": [], "size_bytes": len(ovpn_text.encode("utf-8")), "line_count": len(lines),
+    }
+    block = None
+    for raw in lines:
+        line = raw.strip().lstrip("\ufeff").strip()
+        if block:
+            if line.lower() == f"</{block}>":
+                block = None
+            continue
+        tag = re.match(r"<([\w-]+)>", line)
+        if tag:
+            name = tag[1].lower()
+            if name not in result["inline_blocks"]:
+                result["inline_blocks"].append(name)
+            if name != "connection" and not line.lower().endswith(f"</{name}>"):
+                block = name
+            continue
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        key, value = parts[0].lower(), parts[1]
+        if key in ("proto", "cipher", "auth") and re.fullmatch(r"[\w.-]{1,64}", value):
+            result["protocol" if key == "proto" else key] = value
+        elif key == "remote":
+            try:
+                host = _validated_host(value)
+            except ValueError:
+                continue
+            port = None
+            if len(parts) > 2 and not parts[2].startswith(("#", ";")):
+                if not re.fullmatch(r"[0-9]{1,5}", parts[2]) or not 1 <= int(parts[2]) <= 65535:
+                    continue
+                port = int(parts[2])
+            result["remotes"].append({"host": host, "port": port})
+    return result
+
+
+def _validate_url(value: str, *, proxy: bool = False) -> None:
+    message = "Invalid proxy URL" if proxy else "Expected an HTTP(S) URL"
+    if not value or re.search(r"[\s\x00-\x1f\x7f-\x9f\\]", value):
+        raise ValueError(message)
+    schemes = ("http", "https")
+    if proxy:
+        schemes += ("socks", "socks4", "socks4a", "socks5", "socks5h")
+        if "://" not in value:
+            value = "http://" + value
+    try:
+        parsed = urllib.parse.urlsplit(value)
+        authority = parsed.netloc.rsplit("@", 1)[-1]
+        if "[" in authority and not re.fullmatch(r"\[[^]]+\](?::[0-9]+)?", authority):
+            raise ValueError(message)
+        if (parsed.scheme not in schemes or not parsed.hostname or parsed.port == 0
+                or parsed.netloc.endswith(":") or parsed.netloc.count("@") > 1
+                or (proxy and (parsed.path not in ("", "/") or parsed.query or parsed.fragment))):
+            raise ValueError(message)
+        _validated_host(parsed.hostname)
+    except ValueError:
+        raise ValueError(message) from None
+
+
+class _HTTPRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _validate_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def detect_http_proxy(explicit_proxy: Optional[str] = None) -> Optional[str]:
     if explicit_proxy is not None:
         val = explicit_proxy.strip()
-        return None if val.lower() in ("", "none", "direct") else val
+        if val.lower() in ("", "none", "direct"):
+            return None
+        _validate_url(explicit_proxy, proxy=True)
+        return explicit_proxy
     for env_key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
-        val = os.environ.get(env_key, "").strip()
+        val = os.environ.get(env_key, "")
         if val:
+            _validate_url(val, proxy=True)
             return val
     return None
 
 
 def http_get_text(url: str, proxy: Optional[str] = None, timeout: float = 25.0) -> str:
     """Fetch text over HTTP(S). Prefers curl.exe on Windows for robust proxy/TLS handling."""
-    curl_path = shutil.which("curl.exe") or shutil.which("curl")
+    _validate_url(url)
+    if proxy:
+        _validate_url(proxy, proxy=True)
+    elif proxy is None:
+        # Both HTTP clients may consult the environment, including on redirect.
+        for key in ("http_proxy", "https_proxy", "all_proxy"):
+            for spelling in (key, key.upper()):
+                if os.environ.get(spelling):
+                    _validate_url(os.environ[spelling], proxy=True)
+    curl_path = shutil.which("curl.exe" if os.name == "nt" else "curl")
     if curl_path:
         cmd = [
-            curl_path,
+            curl_path, "-q", "--globoff",
+            "--proto", "=http,https", "--proto-redir", "=http,https",
             "-sSL",
             "--fail",
             "--max-time",
@@ -174,14 +328,19 @@ def http_get_text(url: str, proxy: Optional[str] = None, timeout: float = 25.0) 
         elif proxy == "":
             cmd.append("--noproxy")
             cmd.append("*")
-        cmd.append(url)
-        proc = subprocess.run(cmd, capture_output=True, timeout=timeout + 10)
-        if proc.returncode == 0 and proc.stdout:
-            return proc.stdout.decode("utf-8", errors="replace")
+        cmd.extend(["--", url])
+        try:
+            proc = subprocess.run(cmd, capture_output=True, timeout=timeout + 10)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        else:
+            if proc.returncode == 0 and proc.stdout:
+                return proc.stdout.decode("utf-8", errors="replace")
 
-    # Fallback to stdlib urllib
-    handlers: list[urllib.request.BaseHandler] = []
-    if proxy and not proxy.lower().startswith("socks"):
+    handlers: list[urllib.request.BaseHandler] = [_HTTPRedirectHandler()]
+    if proxy:
+        if proxy.lower().startswith("socks") and "://" in proxy:
+            raise RuntimeError("SOCKS proxy requires curl")
         handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
     elif proxy == "":
         handlers.append(urllib.request.ProxyHandler({}))
@@ -395,6 +554,9 @@ def fetch_vpngate_nodes(
     log: Optional[Callable[[str], None]] = None,
 ) -> list[VpnGateNode]:
     """Fetch VPNGate servers from HTML (full UDP+TCP) enriched with CSV API metadata."""
+    _validate_url(base_url)
+    if proxy:
+        _validate_url(proxy, proxy=True)
     base = base_url.rstrip("/")
     html_nodes: list[VpnGateNode] = []
     csv_nodes: list[VpnGateNode] = []
@@ -458,6 +620,8 @@ def fetch_vpngate_nodes(
 
 
 def _country_matches(node: VpnGateNode, query_items: Iterable[str]) -> bool:
+    if isinstance(query_items, str):
+        query_items = query_items.split(",")
     queries = [q.strip().lower() for q in query_items if q and q.strip()]
     if not queries or any(q in ("all", "*", "全部") for q in queries):
         return True
@@ -465,9 +629,10 @@ def _country_matches(node: VpnGateNode, query_items: Iterable[str]) -> bool:
     cs = node.country_short.lower()
     for q in queries:
         if q in COUNTRY_ALIASES:
-            if any(alias == cs or alias in cl for alias in COUNTRY_ALIASES[q]):
+            if any(alias in (cs, cl) or (len(alias) > 3 and re.search(rf"\b{re.escape(alias)}\b", cl))
+                   for alias in COUNTRY_ALIASES[q]):
                 return True
-        if q == cs or q in cl:
+        elif q == cs or q in cl:
             return True
     return False
 
